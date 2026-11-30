@@ -1,0 +1,24 @@
+{
+  "name": "magic-cleave",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "First-person magic cleave sandbox with real-time mesh slicing and physics destruction",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@dimforge/rapier3d-compat": "^0.14.0",
+    "@mediapipe/tasks-vision": "^1.2.3",
+    "lil-gui": "^0.20.0",
+    "three": "^0.170.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.170.0",
+    "typescript": "~5.6.3",
+    "vite": "^6.0.3"
+  }
+}

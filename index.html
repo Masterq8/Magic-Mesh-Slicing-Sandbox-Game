@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CLEAVE — Magic Slicing Sandbox</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <canvas id="viewport"></canvas>
+
+    <div id="hud">
+      <div id="skill-panel">
+        <div class="skill-slot active" data-skill="cleave">
+          <svg viewBox="0 0 64 64" aria-hidden="true">
+            <defs>
+              <linearGradient id="rune" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#fff3c4" />
+                <stop offset="100%" stop-color="#e0a33a" />
+              </linearGradient>
+            </defs>
+            <circle cx="32" cy="32" r="27" fill="rgba(12,16,24,0.72)" stroke="rgba(255,214,138,0.75)" stroke-width="2" />
+            <path d="M18 44 L44 16" stroke="url(#rune)" stroke-width="3.2" stroke-linecap="round" />
+            <path d="M20 22 L42 42" stroke="url(#rune)" stroke-width="2" stroke-linecap="round" opacity="0.75" />
+            <circle cx="32" cy="32" r="12.5" fill="none" stroke="rgba(255,231,178,0.55)" stroke-width="1.2" />
+          </svg>
+          <span class="skill-index">9</span>
+        </div>
+        <div class="skill-name">CLEAVE</div>
+        <div class="skill-desc">空间斩击</div>
+      </div>
+
+      <div id="crosshair">
+        <span class="ring"></span>
+        <span class="dot"></span>
+      </div>
+
+      <div id="top-right">
+        <div id="mode-chip">观察模式</div>
+        <button id="reset-button" type="button"><span>R</span> 重置场景</button>
+      </div>
+
+      <div id="bottom-bar">
+        <span><b>WASD</b> 移动</span>
+        <span><b>Space</b> 跳跃</span>
+        <span><b>Shift</b> 加速</span>
+        <span class="sep"></span>
+        <span><b>Alt / 右键</b> 切割模式</span>
+        <span><b>左键拖拽</b> 斩击</span>
+        <span><b>F</b> 调试</span>
+        <span><b>G</b> 特效</span>
+        <span><b>M</b> 音效</span>
+      </div>
+
+      <div id="stats-strip">
+        <span id="stat-fps">-- FPS</span>
+        <span id="stat-pieces">-- MESH</span>
+        <span id="stat-bodies">-- BODY</span>
+        <span id="stat-cuts">-- CUTS</span>
+      </div>
+
+      <div id="toast"></div>
+    </div>
+
+    <div id="flash"></div>
+
+    <div id="loading">
+      <div class="loading-card">
+        <div class="loading-title">CLEAVE</div>
+        <div class="loading-sub">初始化物理与渲染管线…</div>
+        <div class="loading-bar"><i></i></div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
