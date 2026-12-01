@@ -76,7 +76,7 @@ function paint(geometry: THREE.BufferGeometry, hex: number, offsetY = 0): THREE.
  * faceted mountains that the fog turns into a hazy backdrop.
  */
 export class SkyDecor {
-  private clouds: THREE.Group;
+  private clouds: THREE.InstancedMesh;
   private cloudDrift = 0;
   private disposables: Array<THREE.BufferGeometry | THREE.Material | THREE.Texture> = [];
 
@@ -85,29 +85,44 @@ export class SkyDecor {
     const sunTexture = createSunTexture();
     this.disposables.push(cloudTexture, sunTexture);
 
-    this.clouds = new THREE.Group();
-    this.clouds.name = 'clouds';
-    for (let i = 0; i < 16; i++) {
-      const material = new THREE.SpriteMaterial({
+    // One instanced billboard pool draws all clouds in a single call: sixteen
+    // individual sprites used to cost sixteen draw calls for the same sky.
+    this.clouds = new THREE.InstancedMesh(
+      new THREE.PlaneGeometry(1, 1),
+      new THREE.MeshBasicMaterial({
         map: cloudTexture,
         transparent: true,
-        opacity: 0.42 + Math.random() * 0.38,
+        opacity: 0.55,
         depthWrite: false,
-        color: new THREE.Color().setHSL(0.58, 0.1, 0.95 + Math.random() * 0.05),
-      });
-      const sprite = new THREE.Sprite(material);
+        fog: false,
+      }),
+      16,
+    );
+    this.clouds.name = 'clouds';
+    this.clouds.frustumCulled = false;
+    const dummy = new THREE.Object3D();
+    for (let i = 0; i < 16; i++) {
       const angle = Math.random() * Math.PI * 2;
       const radius = 90 + Math.random() * 120;
       const scale = 42 + Math.random() * 46;
-      sprite.position.set(
+      dummy.position.set(
         Math.cos(angle) * radius,
         46 + Math.random() * 34,
         Math.sin(angle) * radius,
       );
-      sprite.scale.set(scale, scale * (0.5 + Math.random() * 0.2), 1);
-      this.clouds.add(sprite);
-      this.disposables.push(material);
+      // Billboards face the play area; the camera never leaves the valley, so a
+      // fixed orientation is indistinguishable from a per-frame lookAt.
+      dummy.lookAt(0, dummy.position.y, 0);
+      dummy.scale.set(scale, scale * (0.5 + Math.random() * 0.2), 1);
+      dummy.updateMatrix();
+      this.clouds.setMatrixAt(i, dummy.matrix);
+      this.clouds.setColorAt(
+        i,
+        new THREE.Color().setHSL(0.58, 0.1, 0.95 + Math.random() * 0.05),
+      );
     }
+    this.disposables.push(this.clouds.material as THREE.Material);
+    this.disposables.push(this.clouds.geometry);
     this.scene.add(this.clouds);
 
     // Sun disc sits along the key light direction.

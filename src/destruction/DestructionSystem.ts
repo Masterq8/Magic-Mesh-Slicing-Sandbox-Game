@@ -3,6 +3,8 @@ import { PhysicsWorld, RAPIER } from '../core/PhysicsWorld';
 import { ResourceManager } from '../core/ResourceManager';
 import { MeshSlicer, type CapTint, type SlicePieceData } from '../slicing/MeshSlicer';
 import { SupportGraph } from './SupportGraph';
+import { BatchRenderer } from './BatchRenderer';
+import { ASYNC_CUT_THRESHOLD, SliceQueue, type SliceJobMeta, type SliceQueueHost } from './SliceQueue';
 
 export type RigidBodyKind = THREE.Mesh | THREE.Group;
 
@@ -24,9 +26,16 @@ export interface SliceableEntity {
   materialKind: EntityMaterial;
   /** Terrain interior tint, expressed in this mesh's local space. */
   capTint: CapTint | null;
+  /** Per-instance albedo multiplier (Phase 9 batching carries colour here). */
+  surfaceTint: THREE.Color;
+  capTintColor: THREE.Color;
   impactResponse: ImpactResponse | null;
   friction: number;
   sleeping: () => boolean;
+  /** Timestamp used by the piece-limit eviction score. */
+  spawnedAt: number;
+  /** True while a worker job owns this piece (no second cut allowed). */
+  pendingSlice?: boolean;
 }
 
 export interface RegisterOptions {
@@ -36,6 +45,9 @@ export interface RegisterOptions {
   volume: number;
   tag?: EntityTag;
   capTint?: CapTint | null;
+  /** Albedo multiplier for the surface / cross-section material. */
+  surfaceTint?: THREE.Color;
+  capTintColor?: THREE.Color;
   /** Asymmetric response to a slash, used to keep terrain bottoms planted. */
   impactResponse?: ImpactResponse | null;
   linearDamping?: number;
@@ -92,15 +104,31 @@ export class DestructionSystem {
   readonly recentCuts: Array<{ position: THREE.Vector3; tag: EntityTag }> = [];
   /** Contact graph that decides which modules may still be treated as rigid. */
   readonly support = new SupportGraph();
+  /** Phase 9: multi-draw batching of every sliceable piece. */
+  readonly batch: BatchRenderer;
+  /** Phase 9: worker-backed cut queue for slashes that hit many entities. */
+  readonly queue: SliceQueue;
   private colliderMaterials = new Map<number, EntityMaterial>();
+  private tintCache = new Map<string, THREE.Material>();
+  private scratchMatrix = new THREE.Matrix4();
+  /** Camera position, kept up to date by the render loop for eviction scoring. */
+  readonly viewPosition = new THREE.Vector3();
 
   constructor(
-    private scene: THREE.Scene,
+    readonly scene: THREE.Scene,
     private physics: PhysicsWorld,
     private resources: ResourceManager,
   ) {
     // PhysicsWorld reports the material of the heavier contact for impact audio.
     this.physics.materialOf = (handle) => this.colliderMaterials.get(handle) ?? null;
+    this.batch = new BatchRenderer(scene);
+    const host: SliceQueueHost = {
+      finishWorkerSlice: (meta, positive, negative) => this.finishWorkerSlice(meta, positive, negative),
+      abortWorkerSlice: (meta) => {
+        meta.entity.pendingSlice = false;
+      },
+    };
+    this.queue = new SliceQueue(host);
   }
 
   /** Adds a mesh as a dynamic rigid body and starts tracking it. */
@@ -111,7 +139,10 @@ export class DestructionSystem {
     mesh.castShadow = castsShadow;
     mesh.receiveShadow = true;
     mesh.updateMatrixWorld(true);
-    if (!mesh.parent) this.scene.add(mesh);
+    // Batched pieces are drawn by `BatchRenderer`; their own mesh stays out of
+    // the scene graph and only carries the transform.
+    if (this.batch.enabled) mesh.visible = false;
+    else if (!mesh.parent) this.scene.add(mesh);
 
     const pos = mesh.position;
     const quat = mesh.quaternion;
@@ -156,9 +187,12 @@ export class DestructionSystem {
       tag,
       materialKind,
       capTint: options.capTint ?? null,
+      surfaceTint: options.surfaceTint ?? new THREE.Color(1, 1, 1),
+      capTintColor: options.capTintColor ?? new THREE.Color(1, 1, 1),
       impactResponse: options.impactResponse ?? null,
       friction: options.friction ?? 0.85,
       sleeping: () => body.isSleeping(),
+      spawnedAt: performance.now(),
     };
     mesh.userData.entityId = entity.id;
     this.colliderMaterials.set(collider.handle, materialKind);
@@ -167,6 +201,13 @@ export class DestructionSystem {
       if (!fixedBody) this.support.markSevered(entity.id);
     }
     this.entities.push(entity);
+    if (this.batch.enabled) this.batch.add(entity);
+    else {
+      // Registered while the batching A/B switch is off.
+      const surface = this.tinted(entity.surfaceMaterial, entity.surfaceTint);
+      const cap = this.tinted(entity.capMaterial, entity.capTintColor);
+      entity.mesh.material = Array.isArray(entity.mesh.material) ? [surface, cap] : surface;
+    }
     return entity;
   }
 
@@ -227,6 +268,7 @@ export class DestructionSystem {
     const candidates: SliceableEntity[] = [];
     this.recentCuts.length = 0;
     for (const entity of this.entities) {
+      if (entity.pendingSlice) continue;
       const c = entity.mesh.position;
       const distance = worldPlane.distanceToPoint(c);
       if (Math.abs(distance) > entity.radius * 1.02) continue;
@@ -235,12 +277,60 @@ export class DestructionSystem {
       candidates.push(entity);
     }
 
+    // A single slash through a wall hits a dozen modules; those go to the
+    // worker so the cut never blocks the frame it lands on. The count returned
+    // here is what the spell reacts to (hit-stop, toast); `sliceCount` only
+    // counts cuts that really produced two halves.
+    const useQueue = candidates.length > ASYNC_CUT_THRESHOLD && this.queue.available;
     let cuts = 0;
     for (const entity of candidates) {
+      if (useQueue && this.enqueueSlice(entity, worldPlane, impact)) {
+        cuts++;
+        continue;
+      }
       if (this.sliceEntity(entity, worldPlane, impact)) cuts++;
     }
-    this.sliceCount += cuts;
     return cuts;
+  }
+
+  private enqueueSlice(entity: SliceableEntity, worldPlane: THREE.Plane, impact: SliceImpact) {
+    entity.mesh.updateMatrixWorld(true);
+    const worldMatrix = entity.mesh.matrixWorld.clone();
+    const localPlane = worldPlane.clone().applyMatrix4(worldMatrix.clone().invert());
+    const worldQuaternion = new THREE.Quaternion();
+    entity.mesh.getWorldQuaternion(worldQuaternion);
+    const cutCenter = worldPlane.projectPoint(entity.mesh.position, new THREE.Vector3());
+    // Registered now so the hit-stop / audio path sees the terrain hit without
+    // waiting for the worker round trip.
+    this.recentCuts.push({ position: cutCenter.clone(), tag: entity.tag });
+    return this.queue.enqueue(entity, localPlane, worldPlane, impact, {
+      entity,
+      worldMatrix,
+      worldQuaternion,
+      cutY: cutCenter.y,
+    });
+  }
+
+  /** Main thread: turns the worker's two halves into real bodies. */
+  private finishWorkerSlice(
+    meta: SliceJobMeta,
+    positive: SlicePieceData,
+    negative: SlicePieceData,
+  ) {
+    const entity = meta.entity;
+    if (!this.entities.includes(entity)) return;
+    this.removeEntity(entity);
+    this.spawnPiece(positive, entity, meta.worldMatrix, meta.worldQuaternion, meta.cutY, 1, meta.impulse);
+    this.spawnPiece(negative, entity, meta.worldMatrix, meta.worldQuaternion, meta.cutY, -1, meta.impulse);
+    this.wakeNear(entity.mesh.position, entity.radius + 3.5);
+    this.reEvaluateSupport();
+    this.enforcePieceLimit();
+    this.sliceCount++;
+  }
+
+  /** Drains worker results inside the per-frame budget. */
+  updateSliceQueue() {
+    this.queue.update();
   }
 
   /** Cuts a single entity. Returns false when the plane misses it. */
@@ -276,6 +366,7 @@ export class DestructionSystem {
     this.wakeNear(sourceCenter, entity.radius + 3.5);
     this.reEvaluateSupport();
     this.enforcePieceLimit();
+    this.sliceCount++;
     return true;
   }
 
@@ -363,6 +454,8 @@ export class DestructionSystem {
       tag: sourceEntity.tag,
       materialKind: sourceEntity.materialKind,
       capTint,
+      surfaceTint: sourceEntity.surfaceTint,
+      capTintColor: sourceEntity.capTintColor,
       impactResponse: sourceEntity.impactResponse,
       friction: sourceEntity.friction,
       debris: true,
@@ -416,6 +509,7 @@ export class DestructionSystem {
   removeEntity(entity: SliceableEntity) {
     const index = this.entities.indexOf(entity);
     if (index >= 0) this.entities.splice(index, 1);
+    this.batch.remove(entity.id);
     this.scene.remove(entity.mesh);
     // Decorations (grass tufts etc.) are owned by the piece mesh.
     const dispose = entity.mesh.userData.dispose as (() => void) | undefined;
@@ -427,33 +521,102 @@ export class DestructionSystem {
   }
 
   /** Drops the smallest piece once the budget is exceeded. */
+  /**
+   * Phase 9 eviction: drop the piece that is least worth keeping.
+   *
+   * `volume` alone deleted freshly cut pieces right in front of the player, so
+   * the score weights young debris (10x), ignores sleeping debris (0.3x) and
+   * divides by the distance to the camera.
+   */
   private enforcePieceLimit() {
+    if (this.entities.length <= this.maxPieces) return;
+    const now = performance.now();
     while (this.entities.length > this.maxPieces) {
-      let smallest: SliceableEntity | null = null;
+      let victim: SliceableEntity | null = null;
+      let lowest = Number.POSITIVE_INFINITY;
       for (const entity of this.entities) {
-        if (!smallest || entity.volume < smallest.volume) smallest = entity;
+        const age = (now - entity.spawnedAt) / 1000;
+        const distance = entity.mesh.position.distanceTo(this.viewPosition);
+        const score =
+          (entity.volume * (age < 4 ? 10 : 1) * (entity.body.isSleeping() ? 0.3 : 1)) /
+          (distance + 2);
+        if (score < lowest) {
+          lowest = score;
+          victim = entity;
+        }
       }
-      if (!smallest) break;
-      this.removeEntity(smallest);
+      if (!victim) break;
+      this.removeEntity(victim);
     }
   }
 
-  /** Copies simulated transforms back onto the render meshes. */
+  /**
+   * Copies simulated transforms back onto the render side.
+   *
+   * Sleeping and fixed bodies cannot have moved since the last frame, so they
+   * are skipped: only the pieces actually in flight push a new matrix into the
+   * batch (or into their own mesh when batching is switched off).
+   */
   sync() {
     for (const entity of this.entities) {
+      if (entity.body.isSleeping() || entity.body.isFixed()) continue;
       const t = entity.body.translation();
       const r = entity.body.rotation();
       entity.mesh.position.set(t.x, t.y, t.z);
       entity.mesh.quaternion.set(r.x, r.y, r.z, r.w);
+      if (this.batch.enabled) {
+        this.scratchMatrix.compose(entity.mesh.position, entity.mesh.quaternion, entity.mesh.scale);
+        this.batch.setMatrix(entity.id, this.scratchMatrix);
+      }
     }
+    this.batch.maintain();
+  }
+
+  /** Phase 9: A/B switch between batched and per-piece rendering. */
+  setBatching(enabled: boolean) {
+    if (enabled === this.batch.enabled) return;
+    if (!enabled) {
+      // The shared materials are white (colour rides on the batch instance), so
+      // the fallback path needs its palette baked back into a material.
+      for (const entity of this.entities) {
+        const surface = this.tinted(entity.surfaceMaterial, entity.surfaceTint);
+        const cap = this.tinted(entity.capMaterial, entity.capTintColor);
+        entity.mesh.material = Array.isArray(entity.mesh.material) ? [surface, cap] : surface;
+      }
+    } else {
+      for (const entity of this.entities) {
+        entity.mesh.material = Array.isArray(entity.mesh.material)
+          ? [entity.surfaceMaterial, entity.capMaterial]
+          : entity.surfaceMaterial;
+      }
+    }
+    this.batch.setEnabled(enabled, this.entities);
+  }
+
+  /** Cached clone of a shared material with one palette colour baked in. */
+  private tinted(material: THREE.Material, tint: THREE.Color): THREE.Material {
+    const key = `${material.uuid}:${tint.getHexString()}`;
+    const cached = this.tintCache.get(key);
+    if (cached) return cached;
+    const clone = material.clone();
+    (clone as THREE.MeshStandardMaterial).color.copy(tint);
+    clone.name = `${material.name}#${tint.getHexString()}`;
+    this.tintCache.set(key, clone);
+    return clone;
+  }
+
+  get useBatching() {
+    return this.batch.enabled;
   }
 
   clear() {
+    this.queue.cancelAll();
     for (const entity of [...this.entities]) this.removeEntity(entity);
     this.entities.length = 0;
     this.sliceCount = 0;
     this.support.clear();
     this.colliderMaterials.clear();
+    this.batch.clear();
   }
 
   get stats() {

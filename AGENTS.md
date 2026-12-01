@@ -10,7 +10,8 @@
 **Phase 3（封闭山丘与地形切割）**、**Phase 4（场景美术 + 魔法视觉特效 + 音效）**、
 **Phase 5（程序化材质 + 性能优化 + 重置内存回归 + 自动画质）**、
 **Phase 6（魔法轨迹与空间扭曲特效）**、**Phase 7（MediaPipe 体感手势 + 虚拟手部）**、
-**Phase 8（斩击顿帧 + 建筑粘接图 + 精准命中 + 材质音效 + 地质剖面）**。
+**Phase 8（斩击顿帧 + 建筑粘接图 + 精准命中 + 材质音效 + 地质剖面）**、
+**Phase 9（BatchedMesh 合批 + Worker 切割队列 + 分级回收 + 首屏瘦身 + Playwright 回归）**。
 手势输入已完成：仅在用户开启摄像头时按需 `import('@mediapipe/tasks-vision')`，
 模型与 wasm 放在 `public/`，首屏包体不受影响。
 
@@ -21,15 +22,17 @@ npm install
 npm run dev        # http://127.0.0.1:5173
 npm run build      # tsc --noEmit && vite build
 npm run typecheck
+npm run test:e2e   # Playwright 5 条用例（使用本机 Chrome，无需下载浏览器）
 node tools/capture-server.mjs   # 测试用：把画布截图写入 tests/evidence/
 ```
 
 ## 技术栈
 
 - Vite 6 + TypeScript（strict）
-- Three.js r170（渲染 / 几何 / Shader）
-- @dimforge/rapier3d-compat 0.14（刚体、碰撞、角色控制器、命中查询、碰撞事件）
-- lil-gui（调试面板）
+- Three.js r170（渲染 / 几何 / Shader / BatchedMesh）
+- @dimforge/rapier3d 0.14（wasm 作为独立资源加载，不再 base64 内联）
+- lil-gui（调试面板，首次按 F 时动态 `import()`）
+- @playwright/test（E2E 回归，`channel: 'chrome'` 复用本机浏览器）
 
 后处理：`EffectComposer` + `RenderPass` + `UnrealBloomPass` + 自定义魔纹扭曲 ShaderPass + `OutputPass` + FXAA。
 
@@ -38,19 +41,21 @@ node tools/capture-server.mjs   # 测试用：把画布截图写入 tests/eviden
 ```
 src/
   core/         SceneManager / PhysicsWorld(含碰撞事件) / ResourceManager / PostProcessing(后处理管线) / QualityGovernor(自动画质)
-  materials/    ProceduralTextures(Canvas 分形噪声贴图) / UvUtils(按尺寸烘焙平铺 UV)
+  materials/    ProceduralTextures(Canvas 分形噪声贴图) / UvUtils(按尺寸烘焙平铺 UV) / MaterialLibrary(共享材质 + 实例色)
   input/        InputTypes(统一接口) / InputManager(键鼠+模式) / MouseInputProvider / OneEuroFilter / GestureStateMachine / HandGestureInputProvider
   player/       PlayerController(第一人称角色控制器)
-  environment/  EnvironmentManager(天空/光照/地面) / GrassField(实例化草海+野花) / TreeField(低模树石) / SkyDecor(云/远山/太阳)
-  factories/    PropFactory(测试刚体) / BuildingFactory(模块化建筑) / TerrainFactory(可切山丘) / HillDecorator(草花实例)
-  slicing/      MeshSlicer(网格切割+分层封盖) / CutPlaneSolver(屏幕轨迹→切割平面)
-  destruction/  DestructionSystem(实体注册、切割替换、唤醒邻居、冲击响应、碎块上限、切口记录) / SupportGraph(建筑接触图)
+  environment/  EnvironmentManager(天空/光照/地面) / GrassField(实例化草海+野花) / TreeField(低模树石 BatchedMesh) / SkyDecor(云/远山/太阳)
+  factories/    PropFactory(测试刚体) / BuildingFactory(模块化建筑) / TerrainFactory(可切山丘) / HillDecorator(草花实例池)
+  slicing/      MeshSlicer(网格切割+分层封盖) / CutPlaneSolver(屏幕轨迹→切割平面) / SliceWorker(Worker 内切割)
+  destruction/  DestructionSystem(实体注册、切割替换、唤醒邻居、冲击响应、分级回收) / SupportGraph(建筑接触图)
+                / BatchRenderer(按材质 BatchedMesh 合批) / SliceQueue(异步切割队列)
   spell/        CleaveSpell(斩击生命周期) / SpellManager(输入→法术绑定)
   effects/      SpellTrail(速度驱动刀痕+能量流+月牙光刃) / ParticleSystem / SpellEffectManager / MagicCircle(多层符文阵) / Shockwave / SpatialCracks / VirtualHandVisual / CutPreviewLine
   audio/        AudioManager(WebAudio 程序化蓄力/释放/切割/碰撞音)
   debug/        DebugVisuals(切割平面/射线/碰撞体)
-  ui/           HUD / DebugPanel / CameraConsentModal(摄像头授权与采集状态)
-tests/evidence/ 验收截图
+  ui/           HUD / DebugPanel(懒加载 lil-gui) / CameraConsentModal(摄像头授权与采集状态)
+tests/e2e/       Playwright 回归用例（sandbox.spec.ts 5 条）
+tests/evidence/  验收截图
 docs/           开发计划、架构、测试报告
 ```
 
@@ -131,24 +136,45 @@ __MAGIC__.injectHandFrame(landmarks21, timestamp)  // 无摄像头注入手部�
 __MAGIC__.timeScale()             // { timeScale, hitStop } 顿帧状态
 __MAGIC__.setSupportGraph(true|false) // 建筑粘接图开关（false = 旧的全动态行为）
 __MAGIC__.support()               // { enabled, nodes } 粘接图节点数
+__MAGIC__.batching()              // Phase 9: { enabled, batches, instances, compactions }
+__MAGIC__.setBatching(true|false) // Phase 9: 合批 A/B 开关（false = 每个碎块一个 Mesh）
 ```
 
+`stats()` 在 Phase 9 增加了帧时字段：`frameMs`（本帧应用侧耗时）、`frameP99`（最近 240 帧的 p99）、
+`physicsMs`（物理步耗时）。这三个值不含 vsync 等待，比 rAF delta 更能反映真实开销。
+
 > 帧率测量：Chrome 窗口被遮挡时 rAF 会被节流到 ~1 Hz，读数会失真；测性能前必须把浏览器窗口置于前台。
+> 窗口不在前台时 rAF delta 会被合成器量化（常见 16.7 / 12.5 ms 台阶），此时看 `frameP99` 更准。
 
 ## 已知限制
 
 - 只保证**封闭凸网格**切割正确；凹网格依赖边界环路焊接，尚未针对非流形网格验证。
-- 碎块上限 `maxPieces = 420`，超出后回收最小碎块。
+- 碎块上限 `maxPieces = 420`；超出后按 `volume × 新鲜度 × 休眠 × 1/(dist+2)` 打分淘汰最低分，
+  眼前新砍出的碎块不会立刻被回收（休眠碎块权重 0.3，4 秒内权重 10）。
 - 建筑模块默认 `Fixed`（Phase 8 起由 `SupportGraph` 判定），只有失去接地路径的连通分量才转 `Dynamic`；
   整环切穿时上层是"落到下层碎块上"而不是垮塌几米，位移量取决于被切层的厚度。
 - 山丘截面是草皮镶边 + 棕色表土 + 浅灰岩芯的三层顶点色，不是真实层理。
-- 草海与树石是纯装饰：无碰撞体、不参与切割；只有山丘上的草花作为碎块子节点跟随。
+- 草海与树石是纯装饰：无碰撞体、不参与切割；山丘草花改为共享 `InstancedMesh` 实例池，
+  每帧按碎块世界矩阵更新（休眠碎块跳过）。
 - 空间裂纹与魔法阵是**面向相机的公告板**：切割平面包含视点，画在平面内会被看成一条线。
 - 音效需要用户手势解锁；自动化测试只能验证不报错与开关状态，无法验证实际听感。
 - 体积 < 0.04 的碎屑用盒状碰撞体，极薄尖锐碎片的落地姿态可能有轻微偏差；
   大碎块凸包按 2~3 倍降采样，极薄切口处可能有毫米级穿插。
-- 强破坏场景（300+ 碎块）崩塌窗口平均约 75 FPS（100 Hz 显示器），最差 1% 帧约 45 FPS，
-  碎块休眠后回到 88~100 FPS；绘制调用仍随碎块线性增长（未做合批）。
+- 合批后每个材质一个 draw call：材质数决定 draw call 数，而不是碎块数；
+  代价是 `castShadow` 只能按批次统一（碎屑与建筑同批时同样投影），也无法逐实例关闭阴影。
+- `BatchedMesh` 需要批次内几何属性完全一致；跨材质（例如草地表面带顶点色、砖墙不带）必须分成不同批次。
+- 300+ 碎块实测 draw calls 约 43（合批关闭时同场景 320+）；`frameP99` 约 5 ms，物理约 1.7~2.1 ms/帧。
+- Worker 切割只对**单刀命中 > 4 个实体**启用；其他情况仍在主线程同步切割（避免小刀也付一次消息往返）。
+  Worker 里跑的是同一份 `MeshSlicer`，因此切割结果与主线程逐字节一致。
+- 被 worker 接管的实体在结果返回前标记 `pendingSlice`，不能被第二刀重复切割；`reset()` 会作废在途任务。
+- 广相（包围球）会多算一些实际切不到的实体，因此 `castStroke().cuts` 可能略大于真实产生的碎块数，
+  而 `stats().cuts` 只统计真正切出两半的切割。
+- Rapier 的 wasm 现在是独立资源（`dist/assets/*.wasm`，1.4 MB），首屏 JS 不再内联 base64；
+  静态托管时必须保证 `.wasm` 可访问，否则物理初始化会失败。
+- `lil-gui` 首次按 `F` 才下载，因此第一次打开调试面板有几十毫秒延迟（之后缓存在内存里）。
+- 云层改为单个 `InstancedMesh`（16 个实例共用一张贴图），固定朝向山谷中心；
+  摄像机始终在谷内活动，看不出与逐帧 billboard 的差别。
+
 - 自动画质的降级阈值只在本机验证"不会误触发"，真实低端设备需要复测。
 - 刀痕与局部折射都是**屏幕空间**效果：刀痕深度跟随瞄准距离（`clamp(aimDistance*0.85, 0.9, 14)`），
   不再固定 1.8m，但仍是投影到单一深度上的带状网格；折射只做 UV 采样偏移，不产生真实几何变形。

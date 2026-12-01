@@ -1,8 +1,7 @@
 import * as THREE from 'three';
-import { ResourceManager } from '../core/ResourceManager';
 import type { DestructionSystem } from '../destruction/DestructionSystem';
 import { computeGeometryVolume } from '../slicing/MeshSlicer';
-import { ProceduralTextures } from '../materials/ProceduralTextures';
+import { MaterialLibrary } from '../materials/MaterialLibrary';
 import { scaleUv, tileBoxUv } from '../materials/UvUtils';
 
 interface PropSpec {
@@ -18,46 +17,17 @@ interface PropSpec {
  * scales. Convexity keeps the first slicing version provably watertight.
  */
 export class PropFactory {
-  private materialCache = new Map<string, THREE.MeshStandardMaterial>();
-
   constructor(
     private destruction: DestructionSystem,
-    private resources: ResourceManager,
-    private textures: ProceduralTextures,
+    private materials: MaterialLibrary,
   ) {}
 
-  private surface(spec: PropSpec) {
-    const key = `surface-${spec.surface}`;
-    let material = this.materialCache.get(key);
-    if (!material) {
-      material = this.resources.trackMaterial(
-        new THREE.MeshStandardMaterial({
-          color: new THREE.Color(spec.surface).offsetHSL(0, 0, 0.05),
-          map: this.textures.get('stone'),
-          roughness: 0.82,
-          metalness: 0.02,
-        }),
-      );
-      this.materialCache.set(key, material);
-    }
-    return material;
+  private surface() {
+    return this.materials.surface('stone');
   }
 
-  private cap(spec: PropSpec) {
-    const key = `cap-${spec.cap}`;
-    let material = this.materialCache.get(key);
-    if (!material) {
-      material = this.resources.trackMaterial(
-        new THREE.MeshStandardMaterial({
-          color: spec.cap,
-          map: this.textures.get('soil'),
-          roughness: 0.95,
-          metalness: 0,
-        }),
-      );
-      this.materialCache.set(key, material);
-    }
-    return material;
+  private cap() {
+    return this.materials.cap('soil');
   }
 
   spawn() {
@@ -134,8 +104,8 @@ export class PropFactory {
   }
 
   createProp(spec: PropSpec) {
-    const surfaceMaterial = this.surface(spec);
-    const capMaterial = this.cap(spec);
+    const surfaceMaterial = this.surface();
+    const capMaterial = this.cap();
 
     const mesh = new THREE.Mesh(spec.geometry, surfaceMaterial);
     mesh.position.set(...spec.position);
@@ -146,6 +116,8 @@ export class PropFactory {
     this.destruction.register(mesh, {
       surfaceMaterial,
       capMaterial,
+      surfaceTint: new THREE.Color(spec.surface).offsetHSL(0, 0, 0.05),
+      capTintColor: new THREE.Color(spec.cap),
       volume: Math.max(volume, 0.01),
     });
   }

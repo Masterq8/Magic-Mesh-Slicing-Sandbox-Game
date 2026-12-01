@@ -70,34 +70,56 @@ const TREE_VARIANTS: TreeVariant[] = [
  * they cost one instanced draw call per variant.
  */
 export class TreeField {
-  private meshes: THREE.InstancedMesh[] = [];
+  /** All tree variants share one material, so one batch draws the whole forest. */
+  private trees: THREE.BatchedMesh;
   private material: THREE.MeshLambertMaterial;
-  private rocks: THREE.InstancedMesh;
+  private rocks: THREE.BatchedMesh;
   private rockGeometry: THREE.BufferGeometry;
+  private variantInstances: number[][] = [];
+  private rockInstances: number[] = [];
   private exclusions: GroundExclusion[] = [];
 
   constructor(private scene: THREE.Scene) {
     this.material = new THREE.MeshLambertMaterial({ vertexColors: true });
 
+    const totalTrees = TREE_VARIANTS.reduce((sum, variant) => sum + variant.count, 0);
+    const totalVertices = TREE_VARIANTS.reduce(
+      (sum, variant) => sum + variant.geometry.getAttribute('position').count,
+      0,
+    );
+    const totalIndices = TREE_VARIANTS.reduce((sum, variant) => {
+      const index = variant.geometry.getIndex();
+      return sum + (index ? index.count : variant.geometry.getAttribute('position').count);
+    }, 0);
+
+    this.trees = new THREE.BatchedMesh(totalTrees, totalVertices, totalIndices, this.material);
+    this.trees.name = 'trees';
+    this.trees.castShadow = true;
+    this.trees.receiveShadow = true;
+    this.trees.frustumCulled = false;
+    scene.add(this.trees);
     for (const variant of TREE_VARIANTS) {
-      const mesh = new THREE.InstancedMesh(variant.geometry, this.material, variant.count);
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      mesh.frustumCulled = false;
-      scene.add(mesh);
-      this.meshes.push(mesh);
+      const geometryId = this.trees.addGeometry(variant.geometry);
+      const ids: number[] = [];
+      for (let i = 0; i < variant.count; i++) ids.push(this.trees.addInstance(geometryId));
+      this.variantInstances.push(ids);
     }
 
     this.rockGeometry = paint(new THREE.DodecahedronGeometry(0.6, 0), 0x8d8b7e);
-    this.rocks = new THREE.InstancedMesh(
-      this.rockGeometry,
-      new THREE.MeshLambertMaterial({ vertexColors: true }),
+    const rockVertices = this.rockGeometry.getAttribute('position').count;
+    this.rocks = new THREE.BatchedMesh(
       16,
+      rockVertices,
+      this.rockGeometry.getIndex()?.count ?? rockVertices,
+      new THREE.MeshLambertMaterial({ vertexColors: true }),
     );
+    this.rocks.name = 'rocks';
     this.rocks.castShadow = true;
     this.rocks.receiveShadow = true;
     this.rocks.frustumCulled = false;
     scene.add(this.rocks);
+    const rockGeometryId = this.rocks.addGeometry(this.rockGeometry);
+    for (let i = 0; i < 16; i++) this.rockInstances.push(this.rocks.addInstance(rockGeometryId));
 
     this.rebuild();
   }
@@ -125,7 +147,7 @@ export class TreeField {
     const scale = new THREE.Vector3();
     const color = new THREE.Color();
 
-    this.meshes.forEach((mesh, variantIndex) => {
+    this.variantInstances.forEach((ids, variantIndex) => {
       const variant = TREE_VARIANTS[variantIndex];
       let index = 0;
       const attempts = variant.count * 8;
@@ -144,14 +166,13 @@ export class TreeField {
         quaternion.setFromEuler(euler);
         scale.set(size, size * (0.9 + Math.random() * 0.25), size);
         matrix.compose(position, quaternion, scale);
-        mesh.setMatrixAt(index, matrix);
+        this.trees.setMatrixAt(ids[index], matrix);
         color.setHSL(0.28 + Math.random() * 0.06, 0.5, 0.5 + Math.random() * 0.12);
-        mesh.setColorAt(index, color);
+        this.trees.setColorAt(ids[index], color);
+        this.trees.setVisibleAt(ids[index], true);
         index++;
       }
-      mesh.count = index;
-      mesh.instanceMatrix.needsUpdate = true;
-      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      for (let i = index; i < ids.length; i++) this.trees.setVisibleAt(ids[i], false);
     });
 
     let rockIndex = 0;
@@ -168,24 +189,24 @@ export class TreeField {
       quaternion.setFromEuler(euler);
       scale.set(size, size * (0.6 + Math.random() * 0.4), size * (0.8 + Math.random() * 0.4));
       matrix.compose(position, quaternion, scale);
-      this.rocks.setMatrixAt(rockIndex, matrix);
+      this.rocks.setMatrixAt(this.rockInstances[rockIndex], matrix);
       color.setHSL(0.11, 0.1 + Math.random() * 0.12, 0.5 + Math.random() * 0.15);
-      this.rocks.setColorAt(rockIndex, color);
+      this.rocks.setColorAt(this.rockInstances[rockIndex], color);
+      this.rocks.setVisibleAt(this.rockInstances[rockIndex], true);
       rockIndex++;
     }
-    this.rocks.count = rockIndex;
-    this.rocks.instanceMatrix.needsUpdate = true;
-    if (this.rocks.instanceColor) this.rocks.instanceColor.needsUpdate = true;
+    for (let i = rockIndex; i < this.rockInstances.length; i++) {
+      this.rocks.setVisibleAt(this.rockInstances[i], false);
+    }
   }
 
   dispose() {
-    for (const mesh of this.meshes) {
-      mesh.geometry.dispose();
-      this.scene.remove(mesh);
-    }
-    this.meshes.length = 0;
-    this.rocks.geometry.dispose();
+    this.scene.remove(this.trees);
+    this.trees.dispose();
     this.scene.remove(this.rocks);
+    this.rocks.dispose();
+    for (const variant of TREE_VARIANTS) variant.geometry.dispose();
+    this.rockGeometry.dispose();
     this.material.dispose();
   }
 }

@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { ResourceManager } from '../core/ResourceManager';
 import type { DestructionSystem, SliceableEntity } from '../destruction/DestructionSystem';
 import { computeGeometryVolume } from '../slicing/MeshSlicer';
-import { ProceduralTextures } from '../materials/ProceduralTextures';
+import { MaterialLibrary } from '../materials/MaterialLibrary';
 import { scaleUv, tileBoxUv } from '../materials/UvUtils';
 
 type MaterialKey = 'stone' | 'brick' | 'wood' | 'plaster' | 'roof';
@@ -19,22 +19,6 @@ const PALETTE: Record<MaterialKey, Palette> = {
   wood: { surface: 0x8d5f38, cap: 0xc08a52, roughness: 0.85 },
   plaster: { surface: 0xe7dcc4, cap: 0xd3c4a6, roughness: 0.9 },
   roof: { surface: 0xa8513f, cap: 0x7d3a2c, roughness: 0.8 },
-};
-
-/** Which procedural sheet each module reads; the cap shows the cut material. */
-const SURFACE_TEXTURE: Record<MaterialKey, 'brick' | 'stone' | 'wood' | 'plaster' | 'roof'> = {
-  stone: 'stone',
-  brick: 'brick',
-  wood: 'wood',
-  plaster: 'plaster',
-  roof: 'roof',
-};
-const CAP_TEXTURE: Record<MaterialKey, 'stone' | 'wood' | 'soil'> = {
-  stone: 'stone',
-  brick: 'stone',
-  wood: 'wood',
-  plaster: 'stone',
-  roof: 'stone',
 };
 
 export interface StructureAnchor {
@@ -59,12 +43,11 @@ interface Site {
  */
 export class BuildingFactory {
   readonly anchors: StructureAnchor[] = [];
-  private materials = new Map<string, { surface: THREE.Material; cap: THREE.Material }>();
 
   constructor(
     private destruction: DestructionSystem,
     private resources: ResourceManager,
-    private textures: ProceduralTextures,
+    private materials: MaterialLibrary,
   ) {}
 
   spawn() {
@@ -76,36 +59,18 @@ export class BuildingFactory {
   }
 
   private palette(key: MaterialKey, shade = 0) {
-    const cacheKey = `${key}#${shade}`;
-    let entry = this.materials.get(cacheKey);
-    if (!entry) {
-      const spec = PALETTE[key];
-      const color = new THREE.Color(spec.surface);
-      // The map is a greyscale detail layer, so it darkens the palette colour a
-      // little; lift the base tone to keep the intended brightness.
-      color.offsetHSL(0, 0, 0.04);
-      if (shade !== 0) color.offsetHSL(0, 0, shade * 0.045);
-      entry = {
-        surface: this.resources.trackMaterial(
-          new THREE.MeshStandardMaterial({
-            color,
-            map: this.textures.get(SURFACE_TEXTURE[key]),
-            roughness: spec.roughness,
-            metalness: 0.02,
-          }),
-        ),
-        cap: this.resources.trackMaterial(
-          new THREE.MeshStandardMaterial({
-            color: spec.cap,
-            map: this.textures.get(CAP_TEXTURE[key]),
-            roughness: 0.96,
-            metalness: 0,
-          }),
-        ),
-      };
-      this.materials.set(cacheKey, entry);
-    }
-    return entry;
+    const spec = PALETTE[key];
+    const surfaceTint = new THREE.Color(spec.surface);
+    // The map is a greyscale detail layer, so it darkens the palette colour a
+    // little; lift the base tone to keep the intended brightness.
+    surfaceTint.offsetHSL(0, 0, 0.04);
+    if (shade !== 0) surfaceTint.offsetHSL(0, 0, shade * 0.045);
+    return {
+      surface: this.materials.surface(key),
+      cap: this.materials.cap(key === 'wood' ? 'wood' : 'stone'),
+      surfaceTint,
+      capTint: new THREE.Color(spec.cap),
+    };
   }
 
   private toWorld(site: Site, lx: number, ly: number, lz: number): [number, number, number] {
@@ -137,6 +102,8 @@ export class BuildingFactory {
     const entity = this.destruction.register(mesh, {
       surfaceMaterial: palette.surface,
       capMaterial: palette.cap,
+      surfaceTint: palette.surfaceTint,
+      capTintColor: palette.capTint,
       volume: Math.max(Math.abs(volume), 0.005),
       tag: 'building',
       linearDamping: 0.08,

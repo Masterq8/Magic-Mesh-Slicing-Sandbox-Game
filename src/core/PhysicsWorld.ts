@@ -1,4 +1,4 @@
-import * as RAPIER from '@dimforge/rapier3d-compat';
+import * as RAPIER from '@dimforge/rapier3d';
 import * as THREE from 'three';
 import type { EntityMaterial } from '../destruction/DestructionSystem';
 
@@ -23,7 +23,9 @@ export class PhysicsWorld {
   materialOf: ((colliderHandle: number) => EntityMaterial | null) | null = null;
 
   async init() {
-    await RAPIER.init();
+    // The wasm module is compiled by `rapierWasm.ts` when the physics package is
+    // imported (Vite redirects its glue import), so there is nothing to await
+    // here beyond keeping the async signature the boot sequence expects.
     this.world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
     this.world.timestep = this.fixedStep;
     // A few extra iterations keep stacked debris from jittering.

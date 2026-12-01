@@ -1,4 +1,5 @@
-import GUI, { type Controller } from 'lil-gui';
+import type GUI from 'lil-gui';
+import type { Controller } from 'lil-gui';
 import type { DebugVisuals } from '../debug/DebugVisuals';
 import type { CleaveSpell } from '../spell/CleaveSpell';
 import type { SpellEffectManager } from '../effects/SpellEffectManager';
@@ -68,12 +69,15 @@ export class DebugPanel {
     supportGraph: true,
   };
 
-  private gui: GUI;
+  private gui: GUI | null = null;
+  private visible = false;
   private effectsController?: Controller;
   private postFxController?: Controller;
   private audioController?: Controller;
+  private deps: DebugPanelDeps;
 
   constructor(deps: DebugPanelDeps) {
+    this.deps = deps;
     this.options.castDistance = deps.spell.config.castDistance;
     this.options.impactSpeed = deps.spell.config.impactSpeed;
     this.options.bloom = deps.post.settings.bloom;
@@ -83,11 +87,21 @@ export class DebugPanel {
     this.options.distortion = deps.post.settings.distortion;
     this.options.audioEnabled = deps.audio.enabled;
     this.options.volume = deps.audio.volume;
+  }
 
-    this.gui = new GUI({ title: '调试 · Debug' });
-    this.gui.hide();
+  /**
+   * The panel is diagnostic, so `lil-gui` is only downloaded the first time the
+   * player actually opens it (F). That keeps it out of the boot payload.
+   */
+  private async ensureGui(): Promise<GUI> {
+    if (this.gui) return this.gui;
+    const { default: GUI } = await import('lil-gui');
+    const deps = this.deps;
+    const gui = new GUI({ title: '调试 · Debug' });
+    this.gui = gui;
+    gui.hide();
 
-    const overlays = this.gui.addFolder('可视化 Overlays');
+    const overlays = gui.addFolder('可视化 Overlays');
     overlays
       .add(this.options, 'showCutPlane')
       .name('显示切割平面')
@@ -114,7 +128,7 @@ export class DebugPanel {
         deps.visuals.refreshVisibility();
       });
 
-    const spell = this.gui.addFolder('斩击 Cleave');
+    const spell = gui.addFolder('斩击 Cleave');
     spell
       .add(this.options, 'castDistance', 3, 80, 1)
       .name('施法距离')
@@ -128,7 +142,7 @@ export class DebugPanel {
       .name('粒子倍率')
       .onChange((v: number) => deps.onParticleScale(v));
 
-    const fx = this.gui.addFolder('后处理 Post FX');
+    const fx = gui.addFolder('后处理 Post FX');
     this.postFxController = fx
       .add(this.options, 'postFx')
       .name('后处理')
@@ -164,7 +178,7 @@ export class DebugPanel {
         deps.post.applySettings();
       });
 
-    const audio = this.gui.addFolder('音效 Audio');
+    const audio = gui.addFolder('音效 Audio');
     this.audioController = audio
       .add(this.options, 'audioEnabled')
       .name('音效开关')
@@ -174,7 +188,7 @@ export class DebugPanel {
       .name('音量')
       .onChange((v: number) => deps.audio.setVolume(v));
 
-    const world = this.gui.addFolder('世界 World');
+    const world = gui.addFolder('世界 World');
     world
       .add(this.options, 'timeScale', 0.05, 1.5, 0.05)
       .name('时间流速')
@@ -193,7 +207,7 @@ export class DebugPanel {
       .onChange((v: boolean) => deps.onSupportGraph(v));
     world.add({ reset: () => deps.onReset() }, 'reset').name('重置场景 (R)');
 
-    const stats = this.gui.addFolder('性能 Stats');
+    const stats = gui.addFolder('性能 Stats');
     stats.add(this.stats, 'fps').name('FPS').listen().disable();
     stats.add(this.stats, 'pieces').name('Mesh 数量').listen().disable();
     stats.add(this.stats, 'bodies').name('刚体数量').listen().disable();
@@ -202,6 +216,7 @@ export class DebugPanel {
     stats.add(this.stats, 'geometries').name('几何体').listen().disable();
     stats.add(this.stats, 'materials').name('材质').listen().disable();
     stats.add(this.stats, 'cuts').name('累计切割').listen().disable();
+    return gui;
   }
 
   /** Keeps the panel in sync when the hotkeys are used. */
@@ -221,16 +236,21 @@ export class DebugPanel {
   }
 
   setVisible(visible: boolean) {
-    if (visible) this.gui.show();
-    else this.gui.hide();
+    this.visible = visible;
+    if (!visible) {
+      this.gui?.hide();
+      return;
+    }
+    void this.ensureGui().then((gui) => gui.show());
   }
 
   isVisible() {
-    return !this.gui._hidden;
+    return this.visible;
   }
 
   toggle() {
-    this.setVisible(this.gui._hidden);
+    const visible = this.visible;
+    this.setVisible(!visible);
   }
 
   update(measured: DebugStats) {
@@ -238,6 +258,6 @@ export class DebugPanel {
   }
 
   dispose() {
-    this.gui.destroy();
+    this.gui?.destroy();
   }
 }

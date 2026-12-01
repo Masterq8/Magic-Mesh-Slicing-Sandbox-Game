@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { ResourceManager } from '../core/ResourceManager';
 import type { DestructionSystem, SliceableEntity } from '../destruction/DestructionSystem';
 import type { CapTint } from '../slicing/MeshSlicer';
-import { ProceduralTextures } from '../materials/ProceduralTextures';
+import { MaterialLibrary } from '../materials/MaterialLibrary';
 import { HillDecorator } from './HillDecorator';
 
 const GRASS_LOW = 0x5b8f37;
@@ -46,26 +46,13 @@ export class TerrainFactory {
   constructor(
     private destruction: DestructionSystem,
     private resources: ResourceManager,
-    textures: ProceduralTextures,
+    materials: MaterialLibrary,
   ) {
-    this.surfaceMaterial = resources.trackMaterial(
-      new THREE.MeshStandardMaterial({
-        vertexColors: true,
-        map: textures.get('grass'),
-        roughness: 0.95,
-        metalness: 0,
-      }),
-    );
-    this.capMaterial = resources.trackMaterial(
-      new THREE.MeshStandardMaterial({
-        vertexColors: true,
-        map: textures.get('soil'),
-        color: 0xffffff,
-        roughness: 0.98,
-        metalness: 0,
-      }),
-    );
-    this.decorator = new HillDecorator(resources);
+    // Shared batches need one material identity for the whole world; the grass
+    // and bedrock cross-section keep their vertex-coloured layers.
+    this.surfaceMaterial = materials.surface('grass');
+    this.capMaterial = materials.cap('soilVertex');
+    this.decorator = new HillDecorator(resources, destruction.scene);
   }
 
   spawn() {
@@ -104,7 +91,7 @@ export class TerrainFactory {
         },
       });
       entity.body.sleep();
-      this.decorator.decorate(mesh);
+      this.decorator.decorate(entity);
 
       this.anchors.push({
         name: spec.name,
@@ -117,7 +104,12 @@ export class TerrainFactory {
 
   /** Re-dresses a piece produced by a cut. */
   decorate(entity: SliceableEntity) {
-    if (entity.tag === 'terrain') this.decorator.decorate(entity.mesh);
+    if (entity.tag === 'terrain') this.decorator.decorate(entity);
+  }
+
+  /** Phase 9: instance matrices follow the simulated piece transforms. */
+  update() {
+    this.decorator.update();
   }
 }
 

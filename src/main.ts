@@ -23,6 +23,7 @@ import { CameraConsentModal } from './ui/CameraConsentModal';
 import { PostProcessing } from './core/PostProcessing';
 import { AudioManager } from './audio/AudioManager';
 import { ProceduralTextures } from './materials/ProceduralTextures';
+import { MaterialLibrary } from './materials/MaterialLibrary';
 import { QualityGovernor } from './core/QualityGovernor';
 
 interface TestHook {
@@ -111,6 +112,10 @@ interface TestHook {
   setSupportGraph: (enabled: boolean) => void;
   /** Phase 8: anchor-node count of the building support graph. */
   support: () => { enabled: boolean; nodes: number };
+  /** Phase 9: batched multi-draw rendering state. */
+  batching: () => { enabled: boolean; batches: number; instances: number; compactions: number };
+  /** Phase 9: A/B switch between batched and per-piece rendering. */
+  setBatching: (enabled: boolean) => void;
 }
 
 class MagicSandbox {
@@ -133,6 +138,7 @@ class MagicSandbox {
   private debug!: DebugPanel;
   private post!: PostProcessing;
   private textures!: ProceduralTextures;
+  private materials!: MaterialLibrary;
   private governor!: QualityGovernor;
   private audio = new AudioManager();
   private postFxEnabled = true;
@@ -149,6 +155,8 @@ class MagicSandbox {
   private fps = 60;
   private frameAccum = 0;
   private frameCount = 0;
+  private frameWork: number[] = [];
+  private physicsMs = 0;
   private running = false;
   private pendingCapture: ((dataUrl: string) => void) | null = null;
 
@@ -164,13 +172,14 @@ class MagicSandbox {
 
     this.resources = new ResourceManager();
     this.textures = new ProceduralTextures(this.resources);
+    this.materials = new MaterialLibrary(this.resources, this.textures);
     this.destruction = new DestructionSystem(scene, this.physics, this.resources);
     this.environment = new EnvironmentManager(this.sceneManager, this.physics);
     this.environment.build();
 
-    this.props = new PropFactory(this.destruction, this.resources, this.textures);
-    this.buildings = new BuildingFactory(this.destruction, this.resources, this.textures);
-    this.terrain = new TerrainFactory(this.destruction, this.resources, this.textures);
+    this.props = new PropFactory(this.destruction, this.materials);
+    this.buildings = new BuildingFactory(this.destruction, this.resources, this.materials);
+    this.terrain = new TerrainFactory(this.destruction, this.resources, this.materials);
     this.destruction.onPieceSpawned = (entity) => this.terrain.decorate(entity);
     this.spawnScene();
     this.syncMeadowExclusions();
@@ -405,6 +414,7 @@ class MagicSandbox {
   private loop = () => {
     if (!this.running) return;
     requestAnimationFrame(this.loop);
+    const frameStart = performance.now();
 
     // The clock is read once: physics and animation use the clamped step, while
     // the FPS read-out and the quality governor need the real frame time.
@@ -422,8 +432,13 @@ class MagicSandbox {
     this.player.update(dt, { forward, right, sprint, jump });
     this.updateHitStop(dt);
     const simulatedDt = dt * this.hitStopFactor;
+    const physicsStart = performance.now();
     this.physics.step(dt, this.timeScale * this.hitStopFactor);
+    this.physicsMs = performance.now() - physicsStart;
     this.destruction.sync();
+    this.destruction.updateSliceQueue();
+    this.destruction.viewPosition.copy(this.sceneManager.camera.position);
+    this.terrain.update();
     this.player.syncCamera(dt);
     this.audio.setListener(this.sceneManager.camera.position);
     this.environment.update(dt);
@@ -448,6 +463,7 @@ class MagicSandbox {
     this.governor.update(rawDt);
     this.sceneManager.renderer.info.reset();
     this.post.render(dt);
+    this.pushFrameWork(performance.now() - frameStart);
     this.updateStats(rawDt);
 
     if (this.pendingCapture) {
@@ -490,6 +506,18 @@ class MagicSandbox {
     if (this.hitStopFactor < 1) {
       this.hitStopFactor = Math.min(1, this.hitStopFactor + dt / 0.12);
     }
+  }
+
+  /** Ring buffer of the time this app spends per frame (excludes vsync idle). */
+  private pushFrameWork(ms: number) {
+    this.frameWork.push(ms);
+    if (this.frameWork.length > 240) this.frameWork.shift();
+  }
+
+  private static percentile(samples: number[], ratio: number) {
+    if (samples.length === 0) return 0;
+    const sorted = [...samples].sort((a, b) => a - b);
+    return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * ratio))];
   }
 
   private updateStats(dt: number) {
@@ -539,6 +567,10 @@ class MagicSandbox {
         triangles: this.destruction.stats.triangles,
         cuts: this.destruction.sliceCount,
         drawCalls: this.sceneManager.renderer.info.render.calls,
+        // Time this app actually spends per frame (vsync idle excluded).
+        frameMs: this.frameWork[this.frameWork.length - 1] ?? 0,
+        frameP99: MagicSandbox.percentile(this.frameWork, 0.99),
+        physicsMs: this.physicsMs,
       }),
       castStroke: (points) => {
         if (points.length < 2) return { cuts: 0, reason: 'too-short', pieces: 0 };
@@ -682,6 +714,8 @@ class MagicSandbox {
         this.debug.options.supportGraph = enabled;
       },
       support: () => ({ enabled: this.destruction.support.enabled, nodes: this.destruction.support.size }),
+      batching: () => this.destruction.batch.stats,
+      setBatching: (enabled) => this.destruction.setBatching(enabled),
       capture: () =>
         new Promise<string>((resolve) => {
           this.pendingCapture = resolve;
